@@ -402,6 +402,7 @@ impl WindowModel {
                     minimized,
                     on_current_space: on_current,
                     hidden_app: meta.hidden,
+                    capturable: windows::is_capturable_subrole(known.get(&c.wid).and_then(|w| w.subrole.as_deref())),
                     z_index: 0,
                     ax,
                 },
@@ -427,6 +428,7 @@ impl WindowModel {
                     minimized: ow.minimized,
                     on_current_space: onscreen && !ow.minimized,
                     hidden_app: false,
+                    capturable: true,
                     z_index: 0,
                     ax: None,
                 },
@@ -533,6 +535,11 @@ impl WindowModel {
             }
             self.shared.wake_bg(true, false);
         }
+    }
+
+    /// Accessibility subrole of window `wid`, as last read (`None`: unknown window or subrole).
+    pub fn subrole(&self, wid: u32) -> Option<String> {
+        self.shared.lock().wins.get(&wid).and_then(|w| w.subrole.clone())
     }
 
     /// Where events go. They are delivered on the main thread, outside any model lock.
@@ -2409,6 +2416,7 @@ mod tests {
             minimized: false,
             on_current_space: true,
             hidden_app: false,
+            capturable: true,
             z_index: z,
             ax: None,
         }

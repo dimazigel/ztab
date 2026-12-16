@@ -55,6 +55,9 @@ pub struct WinInfo {
     pub on_current_space: bool,
     /// The owning app is hidden (Cmd+H).
     pub hidden_app: bool,
+    /// Whether ZTab may take a thumbnail of it (see [`is_capturable_subrole`]).
+    #[allow(dead_code)] // not read by the spike tools that include this file
+    pub capturable: bool,
     /// Dense front-to-back rank over the returned windows: 0 = frontmost on-screen window.
     /// Off-screen windows (minimized, hidden app, other Space) rank after all on-screen ones.
     pub z_index: usize,
@@ -563,6 +566,14 @@ pub(crate) fn is_window_subrole(s: &str) -> bool {
     s == "AXStandardWindow" || s == "AXDialog"
 }
 
+/// Whether a window with this subrole may be captured for a thumbnail. Dialogs (alerts, update
+/// prompts) never are: they are short-lived, and the app may be waiting in a modal loop for the
+/// answer. The switcher shows them with the app icon. An unknown subrole (no Accessibility, or
+/// the read failed) counts as an ordinary window.
+pub(crate) fn is_capturable_subrole(subrole: Option<&str>) -> bool {
+    subrole.is_none_or(|s| s == "AXStandardWindow")
+}
+
 /// Space membership of each candidate: (on a visible Space, on any Space). On-screen windows are
 /// on a visible Space by definition, so the SkyLight query only runs for off-screen ones.
 pub(crate) fn space_membership(cands: &[CgWin]) -> Vec<(bool, Option<bool>)> {
@@ -617,6 +628,8 @@ pub fn list_windows() -> Vec<WinInfo> {
         // (some Java / game / Electron builds): use the CG-only heuristics instead.
         let app_ax = ax.get(&c.pid).and_then(|o| o.as_ref()).filter(|m| !m.is_empty());
 
+        let capturable =
+            is_capturable_subrole(app_ax.and_then(|m| m.get(&c.wid)).and_then(|w| w.subrole.as_deref()));
         let (title, minimized, el) = match app_ax {
             Some(map) => match map.get(&c.wid) {
                 Some(w) => {
@@ -672,6 +685,7 @@ pub fn list_windows() -> Vec<WinInfo> {
                 minimized,
                 on_current_space: on_current,
                 hidden_app: meta.hidden,
+                capturable,
                 z_index: 0,
                 ax: el,
             },
@@ -1382,6 +1396,23 @@ pub fn focused_window_id() -> Option<u32> {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn dialogs_are_never_captured() {
+        assert!(!is_capturable_subrole(Some("AXDialog")));
+        assert!(!is_capturable_subrole(Some("AXSystemDialog")));
+    }
+
+    #[test]
+    fn ordinary_windows_and_unknown_subroles_are_captured() {
+        assert!(is_capturable_subrole(Some("AXStandardWindow")));
+        assert!(is_capturable_subrole(None));
+    }
+}
+
+#[cfg(test)]
 mod focuser_tests {
     use super::*;
     use std::sync::{Arc, Mutex, mpsc};
@@ -1398,6 +1429,7 @@ mod focuser_tests {
             minimized: false,
             on_current_space: true,
             hidden_app: false,
+            capturable: true,
             z_index: 0,
             ax: None,
         }

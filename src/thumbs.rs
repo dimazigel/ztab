@@ -9,7 +9,7 @@
 //! switcher captures, then background refresh) deduplicated by window id, with a bounded number
 //! of captures in flight so `replayd` is never flooded. A window that fails to capture (gone,
 //! not in the shareable content, blank image) is remembered with exponential backoff so a
-//! periodic background refresh does not retry it in a storm. A failed capture never removes or
+//! repeated background refresh does not retry it in a storm. A failed capture never removes or
 //! overwrites an existing cached thumbnail.
 //!
 //! Main-thread contract: every public call except the `capture_sync*` family returns in well
