@@ -12,8 +12,8 @@
 //! [`model::WindowModel`] (fed by background threads), thumbnails and icons load on background
 //! queues, focusing runs on the [`windows::Focuser`] threads and the log is written by a logger
 //! thread. A [`sysstate::StallDetector`] logs every main-thread stall. Background work
-//! (thumbnail refresh, the model's safety-net rescans) pauses while nobody can see the screen or
-//! the user is away, and the periodic timers slow down meanwhile.
+//! (first thumbnails, thumbnail cache clean-up, the model's safety-net rescans) pauses while
+//! nobody can see the screen or the user is away, and the periodic timers slow down meanwhile.
 
 mod health;
 mod hotkey;
@@ -29,7 +29,7 @@ mod ui;
 mod windows;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::rc::Rc;
 use std::ptr::NonNull;
@@ -66,14 +66,16 @@ use windows::{FocusStage, Focuser, WinInfo};
 /// Thumbnails are captured to fit this many points (2x pixels) — about the largest tile size.
 const THUMB_MAX_W: f64 = 300.0;
 const THUMB_MAX_H: f64 = 190.0;
-/// Background thumbnail refresh: period, maximum age of an on-screen window's thumbnail, and
-/// captures started per tick.
-const REFRESH_EVERY_S: f64 = 2.0;
-const REFRESH_MAX_AGE: Duration = Duration::from_secs(8);
-const REFRESH_BUDGET: usize = 3;
-/// When the panel appears, windows whose thumbnail is missing or older than this are captured
-/// (a quick tap that never shows the panel captures nothing).
-const SHOW_CAPTURE_MAX_AGE: Duration = Duration::from_secs(3);
+/// Period of the activity tick: the pause decision (screen locked, user idle), dropping the
+/// thumbnails of windows that are gone and capturing windows that have none.
+const ACTIVITY_EVERY_S: f64 = 2.0;
+/// First thumbnails (windows that have none) started per activity tick.
+const FIRST_CAPTURE_BUDGET: usize = 3;
+/// A window gets its first thumbnail in the background once it has been on screen this long: not
+/// while it is still opening or half drawn.
+const SETTLED_AFTER: Duration = Duration::from_secs(3);
+/// No window is captured again while its thumbnail is younger than this, whatever asks for it.
+const THUMB_MAX_AGE: Duration = Duration::from_secs(60);
 /// Timer slack macOS may use to coalesce ZTab's periodic wake-ups with others.
 const TIMER_TOLERANCE_S: f64 = 0.5;
 /// Watchdog period while ZTab runs normally.
@@ -84,10 +86,10 @@ const WATCHDOG_EVERY_S: f64 = 1.5;
 /// normally end before the next tick.
 const IDLE_TICK_S: f64 = 10.0;
 const SCREEN_OFF_TICK_S: f64 = 30.0;
-/// A window that became current is captured this long afterwards (unless a fresh thumbnail
-/// exists), so a window minimized while focused (Cmd+M, no FocusLeft) still has a real image.
+/// The subrole of a window that became current is read again this long afterwards, and then it is
+/// captured (unless its thumbnail is younger than `THUMB_MAX_AGE`), so a window minimized while
+/// focused (Cmd+M, no FocusLeft) still has a real image.
 const FOCUSED_CAPTURE_AFTER: Duration = Duration::from_millis(1000);
-const FOCUSED_CAPTURE_MAX_AGE: Duration = Duration::from_secs(3);
 /// Main-thread stall detector: a unit of main-thread work longer than this is a stall. The
 /// summary interval can be changed with `--stall-summary-s`; `--stall-period-ms` adds the probe
 /// mode (see `sysstate::StallDetector`).
@@ -276,6 +278,8 @@ struct State {
     mtm: MainThreadMarker,
     switcher: Switcher,
     thumbs: Thumbnailer,
+    /// Since when each window has been on screen (see [`settled`]).
+    on_screen_since: RefCell<HashMap<u32, Instant>>,
     icons: IconPrefetcher,
     /// Started once Accessibility is granted (or right away for the diagnostics modes).
     model: RefCell<Option<Rc<WindowModel>>>,
@@ -752,21 +756,17 @@ impl State {
     }
 
     /// The panel is visible: capture, in the background, the windows whose thumbnail is missing
-    /// or older than `SHOW_CAPTURE_MAX_AGE`: the selected one first, then in MRU order. Minimized
+    /// or older than `THUMB_MAX_AGE`: the selected one first, then in MRU order. Minimized
     /// windows and windows of hidden apps are skipped (they cannot be captured; their image is
-    /// the one taken when they lost focus); windows that failed recently back off.
+    /// the one taken when they lost focus), and so are dialogs; windows that failed recently back
+    /// off.
     fn capture_for_panel(&self) {
         let gen_ = self.generation.get();
         let wins = self.wins.borrow();
         let sel = self.selected.get();
         let order = self.mru_order.borrow();
-        let wids: Vec<u32> = std::iter::once(sel)
-            .chain(order.iter().copied().filter(|&i| i != sel))
-            .filter_map(|i| wins.get(i))
-            .filter(|w| !w.minimized && !w.hidden_app)
-            .map(|w| w.wid)
-            .collect();
-        self.thumbs.capture_stale(wids, Some(SHOW_CAPTURE_MAX_AGE), THUMB_MAX_W, THUMB_MAX_H, gen_, |g, wid, img| {
+        let wids = panel_captures(&wins, &order, sel);
+        self.thumbs.capture_stale(wids, Some(THUMB_MAX_AGE), THUMB_MAX_W, THUMB_MAX_H, gen_, |g, wid, img| {
             if let Some(st) = state() {
                 st.on_thumbnail(g, wid, img);
             }
@@ -786,7 +786,7 @@ impl State {
         self.session_landed.borrow_mut().push((wid, at));
     }
 
-    /// A background capture (`refresh_stale` / `capture_one`) landed in the cache.
+    /// A background capture (`refresh_stale`) landed in the cache.
     fn on_thumb_update(&self, wid: u32) {
         if !self.active.get() {
             return;
@@ -1007,22 +1007,30 @@ impl State {
         }
     }
 
+    fn subrole(&self, wid: u32) -> Option<String> {
+        self.model().and_then(|m| m.subrole(wid))
+    }
+
     fn on_model_event(&self, e: ModelEvent) {
         match e {
-            ModelEvent::FocusLeft { wid } => {
-                // Still on screen: the moment to get a real image before it is covered or
-                // minimized.
-                self.thumbs.capture_one(wid);
-                log(&format!("model: focus left wid={wid} (capturing)"));
+            ModelEvent::FocusLeft { wid, capture } => {
+                if capture {
+                    // Still on screen: the moment to get an image before it is covered or
+                    // minimized.
+                    self.thumbs.refresh_stale(&[wid], THUMB_MAX_AGE, 1);
+                }
+                log(&format!("model: focus left wid={wid} may_capture={capture}"));
             }
             ModelEvent::Focused { wid } => {
-                log(&format!("model: focused wid={wid}"));
+                log(&format!("model: focused wid={wid} subrole={}", self.subrole(wid).as_deref().unwrap_or("?")));
                 after_on_main(FOCUSED_CAPTURE_AFTER, move || {
-                    if let Some(st) = state() {
-                        st.thumbs.refresh_stale(&[wid], FOCUSED_CAPTURE_MAX_AGE, 1);
+                    // The subrole again first: an app may set it only after creating the window.
+                    if let Some(m) = state().and_then(|st| st.model()) {
+                        m.read_subrole(wid);
                     }
                 });
             }
+            ModelEvent::Confirmed { wid } => self.thumbs.refresh_stale(&[wid], THUMB_MAX_AGE, 1),
             ModelEvent::Minimized { wid } => log(&format!("model: minimized wid={wid}")),
             ModelEvent::Destroyed { wid } => self.thumbs.forget(wid),
             ModelEvent::AppLaunched { pid } => self.icons.prefetch([pid]),
@@ -1031,29 +1039,33 @@ impl State {
     }
 
     /// Every couple of seconds: update the pause state, and while the switcher is closed and
-    /// background work is not paused, refresh stale thumbnails of on-screen windows in the
-    /// background and drop cached thumbnails of windows that are gone.
-    fn refresh_tick(&self) {
+    /// background work is not paused, drop cached thumbnails of windows that are gone and capture
+    /// on-screen windows that have none yet (never focused, or the capture failed). A window that
+    /// has a thumbnail is not captured here: that happens on focus changes and when the panel
+    /// appears only.
+    fn activity_tick(&self) {
         self.read_activity();
         if self.active.get() || self.paused.get().is_some() {
             return;
         }
         let Some(m) = self.model() else { return };
         let ready = m.ready();
+        // Taken even when not ready: a snapshot also asks for rescans of windows the model misses.
         let snap = m.snapshot();
         if ready {
             // Only a complete list may evict (a partial one would drop live thumbnails).
             let all: Vec<u32> = snap.windows.iter().map(|w| w.wid).collect();
             self.thumbs.retain_only(&all);
         }
-        let onscreen: Vec<u32> = snap
-            .mru
-            .iter()
-            .map(|&i| &snap.windows[i])
-            .filter(|w| w.on_current_space && !w.minimized && !w.hidden_app)
-            .map(|w| w.wid)
-            .collect();
-        self.thumbs.refresh_stale(&onscreen, REFRESH_MAX_AGE, REFRESH_BUDGET);
+        let windows = settled(&snap.windows, &mut self.on_screen_since.borrow_mut(), Instant::now());
+        let (ordinary, unsure): (Vec<&WinInfo>, Vec<&WinInfo>) = windows.into_iter().partition(|w| w.capturable);
+        for w in unsure {
+            m.confirm(w.wid);
+        }
+        // No maximum age: only windows without any thumbnail.
+        let first: Vec<u32> = ordinary.iter().map(|w| w.wid).collect();
+        self.thumbs.refresh_stale(&first, Duration::MAX, FIRST_CAPTURE_BUDGET);
+        self.thumbs.unstick();
     }
 
     /// Apply the activity read the previous tick started, and start the next read. The read
@@ -1116,8 +1128,8 @@ impl State {
         }
     }
 
-    /// Pause or resume background work (thumbnail refresh here, the model's safety-net rescans
-    /// and periodic window-list refresh) from the latest activity read and the NSWorkspace state.
+    /// Pause or resume background work (first thumbnails and cache clean-up here, the model's
+    /// safety-net rescans and periodic window-list refresh) from the latest activity read and the NSWorkspace state.
     fn update_pause(&self) {
         let reason = sysstate::pause_reason(&self.activity.get(), self.displays_asleep.get(), self.session_active.get(), self.idle_limit_s.get());
         if reason == self.paused.get() {
@@ -1140,8 +1152,8 @@ impl State {
         self.schedule_timers();
     }
 
-    /// Set up the periodic timers for the current state: the 1.5 s watchdog and the 2 s refresh
-    /// while ZTab runs, or a single slow tick doing both while background work is paused (and
+    /// Set up the periodic timers for the current state: the 1.5 s watchdog and the 2 s activity
+    /// tick while ZTab runs, or a single slow tick doing both while background work is paused (and
     /// the tap and the model are up and no session is open). Resuming restores them at once.
     fn schedule_timers(&self) {
         let installed = self.hk_handle.get().is_some() && self.model.borrow().is_some();
@@ -1175,7 +1187,7 @@ impl State {
         let timers = match mode {
             TimerMode::Normal => vec![
                 make(WATCHDOG_EVERY_S, TIMER_TOLERANCE_S, State::watchdog),
-                make(REFRESH_EVERY_S, TIMER_TOLERANCE_S, State::refresh_tick),
+                make(ACTIVITY_EVERY_S, TIMER_TOLERANCE_S, State::activity_tick),
             ],
             TimerMode::Idle => vec![make(IDLE_TICK_S, 1.0, State::paused_tick)],
             TimerMode::ScreenOff => vec![make(SCREEN_OFF_TICK_S, 3.0, State::paused_tick)],
@@ -1189,7 +1201,7 @@ impl State {
     /// The single tick while background work is paused.
     fn paused_tick(&self) {
         self.watchdog();
-        self.refresh_tick();
+        self.activity_tick();
     }
 
     /// Displays asleep / awake and session switched out / back (NSWorkspace notifications, main
@@ -1504,6 +1516,7 @@ impl State {
             minimized: w.isMiniaturized(),
             on_current_space: !w.isMiniaturized(),
             hidden_app: false,
+            capturable: true,
             z_index: 0,
             ax: None,
         })
@@ -3202,6 +3215,7 @@ fn make_state(mtm: MainThreadMarker, paths: Paths, settings: Settings) -> Rc<Sta
         activity: Cell::new(Activity::default()),
         activity_slot: Arc::new(Mutex::new(ActivitySlot::default())),
         timers: RefCell::new(Vec::new()),
+        on_screen_since: RefCell::new(HashMap::new()),
         timer_mode: Cell::new(None),
         displays_asleep: Cell::new(false),
         session_active: Cell::new(true),
@@ -4149,6 +4163,26 @@ fn main() {
     app.run();
 }
 
+/// The windows to capture when the panel appears: the selected one (`sel`) first, then in MRU
+/// order (`order`), without those that are minimized or whose app is hidden (there is nothing on
+/// screen to capture) and those that are never captured (dialogs).
+fn panel_captures(wins: &[WinInfo], order: &[usize], sel: usize) -> Vec<u32> {
+    std::iter::once(sel)
+        .chain(order.iter().copied().filter(|&i| i != sel))
+        .filter_map(|i| wins.get(i))
+        .filter(|w| w.capturable && !w.minimized && !w.hidden_app)
+        .map(|w| w.wid)
+        .collect()
+}
+
+/// The windows that have been on screen for `SETTLED_AFTER`. `seen`: since when each window has
+/// been on screen, kept between calls.
+fn settled<'a>(wins: &'a [WinInfo], seen: &mut HashMap<u32, Instant>, now: Instant) -> Vec<&'a WinInfo> {
+    let on_screen: Vec<&WinInfo> = wins.iter().filter(|w| w.on_current_space && !w.minimized && !w.hidden_app).collect();
+    seen.retain(|wid, _| on_screen.iter().any(|w| w.wid == *wid));
+    on_screen.into_iter().filter(|w| now.duration_since(*seen.entry(w.wid).or_insert(now)) >= SETTLED_AFTER).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4164,6 +4198,7 @@ mod tests {
             minimized: false,
             on_current_space: true,
             hidden_app: false,
+            capturable: true,
             z_index: 0,
             ax: None,
         }
@@ -4274,6 +4309,38 @@ mod tests {
         let own = std::process::id() as i32;
         let s = ordered(vec![win(99, own), win(1, 10), win(2, 10)], Some(99), &[(2, 9), (1, 8)], Some(own));
         assert_eq!(quick_tap(s, false, false), Some(2));
+    }
+
+    #[test]
+    fn panel_captures_the_selected_window_first_then_by_recent_use() {
+        let hidden = WinInfo { hidden_app: true, ..win(4, 30) };
+        let wins = vec![win(1, 10), win(2, 10), minimized(win(3, 20)), hidden, win(5, 40)];
+        assert_eq!(panel_captures(&wins, &[0, 4, 3, 2, 1], 1), vec![2, 1, 5]);
+    }
+
+    #[test]
+    fn panel_never_captures_a_dialog_even_when_selected() {
+        let dialog = WinInfo { capturable: false, ..win(2, 10) };
+        let wins = vec![win(1, 10), dialog, win(5, 20)];
+        assert_eq!(panel_captures(&wins, &[0, 1, 2], 1), vec![1, 5]);
+    }
+
+    #[test]
+    fn settled_windows_have_been_on_screen_for_a_while() {
+        let t0 = Instant::now();
+        let mut seen = HashMap::new();
+        let mut at = |s: u64, wins: &[WinInfo]| -> Vec<u32> {
+            settled(wins, &mut seen, t0 + Duration::from_secs(s)).iter().map(|w| w.wid).collect()
+        };
+        let hidden = WinInfo { hidden_app: true, ..win(3, 30) };
+        let elsewhere = WinInfo { on_current_space: false, ..win(4, 30) };
+        let wins = vec![win(1, 10), minimized(win(2, 20)), hidden, elsewhere];
+        assert!(at(0, &wins).is_empty(), "just opened");
+        assert!(at(2, &wins).is_empty());
+        assert_eq!(at(4, &wins), vec![1]);
+        assert!(at(6, &[minimized(win(1, 10))]).is_empty());
+        assert!(at(8, &wins).is_empty(), "being restored");
+        assert_eq!(at(11, &wins), vec![1]);
     }
 
     #[test]

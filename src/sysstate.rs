@@ -209,7 +209,7 @@ pub fn activity_now() -> Activity {
     Activity { locked, off_console, idle_s }
 }
 
-/// Why background work (thumbnail refresh, the window model's safety-net rescans and periodic
+/// Why background work (first thumbnails, cache clean-up, the window model's safety-net rescans and periodic
 /// window-list refresh) should pause now, or `None` to run it. Nobody looks at the screen while
 /// it is locked, the displays sleep or the session is switched out, and thumbnails do not change
 /// while the user is away. `displays_asleep` / `session_active` come from NSWorkspace

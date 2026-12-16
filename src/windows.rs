@@ -55,6 +55,9 @@ pub struct WinInfo {
     pub on_current_space: bool,
     /// The owning app is hidden (Cmd+H).
     pub hidden_app: bool,
+    /// ZTab may take a thumbnail of it: a window confirmed to be an ordinary one (see `model.rs`).
+    #[allow(dead_code)] // not read by the spike tools that include this file
+    pub capturable: bool,
     /// Dense front-to-back rank over the returned windows: 0 = frontmost on-screen window.
     /// Off-screen windows (minimized, hidden app, other Space) rank after all on-screen ones.
     pub z_index: usize,
@@ -563,6 +566,13 @@ pub(crate) fn is_window_subrole(s: &str) -> bool {
     s == "AXStandardWindow" || s == "AXDialog"
 }
 
+/// Whether this is the subrole of an ordinary window. Only those are captured for thumbnails: a
+/// dialog (alert, update prompt) is short-lived, and its app may be waiting in a modal loop for
+/// the answer.
+pub(crate) fn is_standard_subrole(subrole: Option<&str>) -> bool {
+    subrole == Some("AXStandardWindow")
+}
+
 /// Space membership of each candidate: (on a visible Space, on any Space). On-screen windows are
 /// on a visible Space by definition, so the SkyLight query only runs for off-screen ones.
 pub(crate) fn space_membership(cands: &[CgWin]) -> Vec<(bool, Option<bool>)> {
@@ -672,6 +682,7 @@ pub fn list_windows() -> Vec<WinInfo> {
                 minimized,
                 on_current_space: on_current,
                 hidden_app: meta.hidden,
+                capturable: false, // only the window model confirms that
                 z_index: 0,
                 ax: el,
             },
@@ -1382,6 +1393,19 @@ pub fn focused_window_id() -> Option<u32> {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_standard_subrole_is_an_ordinary_window() {
+        assert!(is_standard_subrole(Some("AXStandardWindow")));
+        assert!(!is_standard_subrole(Some("AXDialog")));
+        assert!(!is_standard_subrole(Some("AXSystemDialog")));
+        assert!(!is_standard_subrole(None));
+    }
+}
+
+#[cfg(test)]
 mod focuser_tests {
     use super::*;
     use std::sync::{Arc, Mutex, mpsc};
@@ -1398,6 +1422,7 @@ mod focuser_tests {
             minimized: false,
             on_current_space: true,
             hidden_app: false,
+            capturable: true,
             z_index: 0,
             ax: None,
         }
