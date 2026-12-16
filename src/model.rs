@@ -116,13 +116,9 @@ const RESUME_RESCAN_SPREAD: Duration = Duration::from_millis(150);
 /// periodic snapshots into a rescan of its app every `POKE_EVERY`. See [`Asks`].
 const REPOKE_SAME_WINDOW: Duration = Duration::from_secs(30);
 
-/// A window without a thumbnail gets its first one in the background once it has been on screen
-/// this long: later than the capture a second after it gained focus, so that one is never skipped
-/// for an image of a half-drawn window.
-const FIRST_CAPTURE_AFTER: Duration = Duration::from_secs(3);
-/// The same for a window Accessibility has not told about: its app may only be slow to answer (and
-/// the window a dialog), so it has to look broken for this long.
-const FIRST_CAPTURE_AFTER_NO_AX: Duration = Duration::from_secs(10);
+/// A window whose subrole could not be confirmed is asked about again after this long (and at
+/// once when its answer changed).
+const CONFIRM_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 const APP_NOTIFICATIONS: [&str; 6] = [
     "AXWindowCreated",
@@ -143,13 +139,13 @@ const WINDOW_NOTIFICATIONS: [&str; 4] =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelEvent {
     /// `wid` stopped being the current window (the focused window of the active app). It is still
-    /// on screen (not minimized, app not hidden), so it can be captured now.
-    FocusLeft { wid: u32 },
+    /// on screen (not minimized, app not hidden). `capture`: it may be captured now, and the focus
+    /// went to a confirmed ordinary window (never to a dialog its app may be waiting in).
+    FocusLeft { wid: u32, capture: bool },
     /// `wid` became the current window.
     Focused { wid: u32 },
-    /// The subrole of `wid` was read again, as `read_subrole` asked (not sent when the app did not
-    /// answer): `subrole` is up to date now.
-    SubroleRead { wid: u32 },
+    /// The second read of `wid`'s subrole says it is an ordinary window, and it may be captured.
+    Confirmed { wid: u32 },
     Minimized { wid: u32 },
     Destroyed { wid: u32 },
     /// A regular app appeared after the model started (not sent for apps running at start).
@@ -274,7 +270,7 @@ impl WindowModel {
         let mut mark = |what: &'static str| marks.push((what, t0.elapsed().as_secs_f64() * 1000.0));
         let cg = self.shared.cg();
         // Copy what we need from the model.
-        let (apps, known, ready, used, minimized_at, current_cur, active_pid, active_focus_known, last_scan, own_wins) = {
+        let (apps, known, capturable, ready, used, minimized_at, current_cur, active_pid, active_focus_known, last_scan, own_wins) = {
             let st = self.shared.lock();
             let apps: HashMap<i32, AppMeta> = st
                 .apps
@@ -302,7 +298,8 @@ impl WindowModel {
             let active = st.active_pid;
             let afk = active.and_then(|p| st.apps.get(&p)).is_some_and(|a| a.ready && a.focus_known);
             let last_scan: HashMap<i32, Instant> = st.apps.iter().filter_map(|(p, a)| a.last_scan.map(|t| (*p, t))).collect();
-            (apps, known, ready, st.used.clone(), st.minimized_at(), st.current.map(|c| (c.wid, c.pid)), active, afk, last_scan, st.own_wins.clone())
+            let capturable: HashSet<u32> = st.wins.keys().copied().filter(|w| st.may_capture(*w)).collect();
+            (apps, known, capturable, ready, st.used.clone(), st.minimized_at(), st.current.map(|c| (c.wid, c.pid)), active, afk, last_scan, st.own_wins.clone())
         };
         mark("copy");
 
@@ -413,7 +410,7 @@ impl WindowModel {
                     minimized,
                     on_current_space: on_current,
                     hidden_app: meta.hidden,
-                    capturable: windows::is_capturable_subrole(known.get(&c.wid).and_then(|w| w.subrole.as_deref())),
+                    capturable: capturable.contains(&c.wid),
                     z_index: 0,
                     ax,
                 },
@@ -554,7 +551,7 @@ impl WindowModel {
     }
 
     /// Read the subrole of `wid` again, on its app's thread: an app may set it only after it
-    /// created the window. [`ModelEvent::SubroleRead`] follows if the app answers.
+    /// created the window. [`ModelEvent::Confirmed`] follows if it is an ordinary window.
     pub fn read_subrole(&self, wid: u32) {
         let pid = self.shared.lock().wins.get(&wid).map(|w| w.pid);
         if let Some(pid) = pid {
@@ -562,11 +559,11 @@ impl WindowModel {
         }
     }
 
-    /// How long window `wid` of app `pid` must have been on screen before it may get its first
-    /// thumbnail in the background; `None`: not at all (a dialog), or not yet (its subrole is
-    /// still unknown, though its app answers over Accessibility).
-    pub fn first_capture_wait(&self, wid: u32, pid: i32) -> Option<Duration> {
-        self.shared.lock().first_capture_wait(wid, pid)
+    /// `read_subrole` for a window that may still need it (see [`State::confirm_due`]).
+    pub fn confirm(&self, wid: u32) {
+        if self.shared.lock().confirm_due(wid, Instant::now()) {
+            self.read_subrole(wid);
+        }
     }
 
     /// Where events go. They are delivered on the main thread, outside any model lock.
@@ -828,7 +825,7 @@ impl WindowModel {
             // A window that got minimized / hidden / closed meanwhile is no longer capturable.
             evs.into_iter()
                 .filter(|e| match e {
-                    ModelEvent::FocusLeft { wid } => st.on_screen_known(*wid),
+                    ModelEvent::FocusLeft { wid, .. } => st.on_screen_known(*wid),
                     _ => true,
                 })
                 .collect::<Vec<_>>()
@@ -1220,6 +1217,10 @@ struct WinRec {
     el: SendEl,
     title: Option<String>,
     subrole: Option<String>,
+    /// The last second read of the subrole agreed with the first: an ordinary window.
+    confirmed: bool,
+    /// When `confirm_due` last asked for that read.
+    asked: Option<Instant>,
     minimized: bool,
     /// When the minimized flag last changed: until the CG list is newer than this, its on-screen
     /// / Space data for the window may be stale.
@@ -1305,29 +1306,47 @@ impl State {
         self.wins.iter().filter(|(_, w)| w.minimized).map(|(wid, w)| (*wid, w.min_seq)).collect()
     }
 
-    /// See [`WindowModel::first_capture_wait`].
-    fn first_capture_wait(&self, wid: u32, pid: i32) -> Option<Duration> {
-        if self.own_wins.iter().any(|w| w.wid == wid) {
-            return Some(FIRST_CAPTURE_AFTER);
-        }
-        if let Some(w) = self.wins.get(&wid) {
-            let ordinary = w.subrole.is_some() && windows::is_capturable_subrole(w.subrole.as_deref());
-            return ordinary.then_some(FIRST_CAPTURE_AFTER);
-        }
-        // As in `snapshot()`: an app that was scanned and has known windows answers for all of them.
-        let answers = self.apps.get(&pid).is_some_and(|a| a.ready) && self.wins.values().any(|w| w.pid == pid);
-        (!answers).then_some(FIRST_CAPTURE_AFTER_NO_AX)
+    /// `wid` is one of ZTab's own windows, or two reads said it is an ordinary window.
+    fn confirmed(&self, wid: u32) -> bool {
+        self.own_wins.iter().any(|w| w.wid == wid)
+            || self.wins.get(&wid).is_some_and(|w| w.confirmed && windows::is_standard_subrole(w.subrole.as_deref()))
     }
 
-    /// The app thread read the subrole of `wid` again: `None` when the app did not answer,
-    /// `Some(None)` when the window has none.
-    fn subrole_read(&mut self, epoch_: u64, wid: u32, read: Option<Option<String>>) {
-        let Some(subrole) = read else { return };
-        let Some(w) = self.wins.get_mut(&wid).filter(|w| w.epoch == epoch_) else { return };
-        if subrole.is_some() {
-            w.subrole = subrole;
+    /// `wid` may be captured: it is confirmed, its app answers over Accessibility, and that app is
+    /// not focused on a dialog (it may be in a modal loop). Never when unsure.
+    fn may_capture(&self, wid: u32) -> bool {
+        self.confirmed(wid)
+            && self.wins.get(&wid).and_then(|w| self.apps.get(&w.pid)).is_none_or(|a| {
+                let ordinary = |f| self.wins.get(&f).is_some_and(|w| windows::is_standard_subrole(w.subrole.as_deref()));
+                a.busy_since.is_none() && a.focused.is_none_or(ordinary)
+            })
+    }
+
+    /// Whether to ask for the second subrole read of `wid` now; counts as asked. Not for a known
+    /// dialog or an app that does not answer, and at most every `CONFIRM_AGAIN_AFTER`.
+    fn confirm_due(&mut self, wid: u32, now: Instant) -> bool {
+        let Some(w) = self.wins.get_mut(&wid) else { return false };
+        let dialog = w.subrole.is_some() && !windows::is_standard_subrole(w.subrole.as_deref());
+        let busy = self.apps.get(&w.pid).is_some_and(|a| a.busy_since.is_some());
+        if w.confirmed || dialog || busy || w.asked.is_some_and(|t| now.duration_since(t) < CONFIRM_AGAIN_AFTER) {
+            return false;
         }
-        self.events.push(ModelEvent::SubroleRead { wid });
+        w.asked = Some(now);
+        true
+    }
+
+    /// The app thread read the subrole of `wid` again; `None`: the app did not answer, or the
+    /// window has none. Anything but a second "ordinary window" leaves it unconfirmed.
+    fn subrole_read(&mut self, epoch_: u64, wid: u32, read: Option<String>) {
+        let Some(w) = self.wins.get_mut(&wid).filter(|w| w.epoch == epoch_) else { return };
+        w.confirmed = read == w.subrole && windows::is_standard_subrole(read.as_deref());
+        if read.is_some() && read != w.subrole {
+            w.subrole = read;
+            w.asked = None;
+        }
+        if self.may_capture(wid) {
+            self.events.push(ModelEvent::Confirmed { wid });
+        }
     }
 
     /// Make `new` (wid, pid) the current window. `explicit` (ZTab switched to it) enters it into
@@ -1355,7 +1374,8 @@ impl State {
                 self.used.insert(old.wid, old.seq);
             }
             if self.on_screen_known(old.wid) {
-                self.events.push(ModelEvent::FocusLeft { wid: old.wid });
+                let capture = new.is_some_and(|(wid, _)| self.confirmed(wid)) && self.may_capture(old.wid);
+                self.events.push(ModelEvent::FocusLeft { wid: old.wid, capture });
             }
         }
         if let Some((wid, pid)) = new {
@@ -2185,6 +2205,8 @@ impl AppCtx {
             el: SendEl(el),
             title: attrs.title,
             subrole: attrs.subrole,
+            confirmed: false,
+            asked: None,
             minimized: attrs.minimized.unwrap_or(false),
             changed_at: None,
             min_seq: seq,
@@ -2217,11 +2239,7 @@ impl AppCtx {
 
     fn read_subrole(&self, wid: u32) {
         let Some(el) = self.local.borrow().els.get(&wid).cloned() else { return };
-        let read = match windows::ax_attr_res(&el, "AXSubrole") {
-            Ok(v) => Some(v.downcast::<CFString>().ok().map(|s| s.to_string())),
-            Err(AXError::NoValue) | Err(AXError::AttributeUnsupported) => Some(None),
-            Err(_) => None,
-        };
+        let read = windows::ax_attr_res(&el, "AXSubrole").ok().and_then(|v| v.downcast::<CFString>().ok()).map(|s| s.to_string());
         let mut st = self.shared.lock();
         st.subrole_read(self.epoch, wid, read);
         self.shared.flush(st);
@@ -2439,6 +2457,8 @@ impl AppCtx {
                         el: SendEl(el),
                         title: a.title,
                         subrole: a.subrole,
+                        confirmed: false,
+                        asked: None,
                         minimized: a.minimized.unwrap_or(false),
                         changed_at: None,
                         min_seq: s.seq,
@@ -2498,55 +2518,108 @@ mod tests {
         let mut st = State::default();
         for &(wid, pid) in wins {
             st.apps.entry(pid).or_insert_with(|| AppRec::new(1, &AppMeta { name: String::new(), bundle_id: None, hidden: false }));
-            st.wins.insert(wid, WinRec { pid, epoch: 1, el: el(), title: None, subrole: None, minimized: false, changed_at: None, min_seq: 0, in_ax_list: true, added_at: Instant::now() });
+            st.wins.insert(wid, WinRec { pid, epoch: 1, el: el(), title: None, subrole: None, confirmed: false, asked: None, minimized: false, changed_at: None, min_seq: 0, in_ax_list: true, added_at: Instant::now() });
+        }
+        st
+    }
+
+    const STANDARD: &str = "AXStandardWindow";
+
+    fn read(st: &mut State, wid: u32, subrole: &str) {
+        st.subrole_read(1, wid, Some(subrole.into()));
+    }
+
+    /// A state whose windows are all confirmed ordinary ones.
+    fn confirmed_state(wins: &[(u32, i32)]) -> State {
+        let mut st = state_with(wins);
+        for w in st.wins.values_mut() {
+            w.subrole = Some(STANDARD.into());
+            w.confirmed = true;
         }
         st
     }
 
     #[test]
-    fn first_capture_waits_for_the_subrole_unless_accessibility_is_broken() {
+    fn only_two_matching_reads_confirm_a_window() {
         let mut st = state_with(&[(1, 10), (2, 10), (3, 10)]);
-        st.apps.get_mut(&10).unwrap().ready = true;
-        st.wins.get_mut(&1).unwrap().subrole = Some("AXStandardWindow".into());
+        st.wins.get_mut(&1).unwrap().subrole = Some(STANDARD.into());
         st.wins.get_mut(&2).unwrap().subrole = Some("AXDialog".into());
-        assert_eq!(st.first_capture_wait(1, 10), Some(FIRST_CAPTURE_AFTER));
-        assert_eq!(st.first_capture_wait(2, 10), None, "a dialog");
-        assert_eq!(st.first_capture_wait(3, 10), None, "subrole not read yet");
-        assert_eq!(st.first_capture_wait(4, 10), None, "not reported yet by an app that answers");
-        // An app that never answered, and one that reports no window although it has some.
-        for (pid, ready) in [(20, false), (30, true)] {
-            let mut app = AppRec::new(1, &AppMeta { name: String::new(), bundle_id: None, hidden: false });
-            app.ready = ready;
-            st.apps.insert(pid, app);
-            assert_eq!(st.first_capture_wait(5, pid), Some(FIRST_CAPTURE_AFTER_NO_AX));
+        assert!(!st.may_capture(1), "read once only");
+        assert!(!st.may_capture(3), "unknown subrole");
+        assert!(!st.may_capture(9), "a window Accessibility never reported");
+        read(&mut st, 1, STANDARD);
+        read(&mut st, 2, STANDARD);
+        read(&mut st, 3, STANDARD);
+        assert!(st.may_capture(1));
+        assert!(!st.may_capture(2) && !st.may_capture(3), "the first read said something else");
+        assert_eq!(st.events, vec![ModelEvent::Confirmed { wid: 1 }]);
+        read(&mut st, 2, STANDARD);
+        assert!(st.may_capture(2));
+    }
+
+    #[test]
+    fn a_failed_or_different_read_takes_the_confirmation_back() {
+        for answer in [None, Some("AXDialog".to_string())] {
+            let mut st = confirmed_state(&[(1, 10)]);
+            st.subrole_read(1, 1, answer.clone());
+            assert!(!st.may_capture(1), "{answer:?}");
+            assert!(st.events.is_empty());
         }
+        // An answer from a thread that no longer owns the window changes nothing.
+        let mut st = confirmed_state(&[(1, 10)]);
+        st.subrole_read(2, 1, None);
+        assert!(st.may_capture(1));
     }
 
     #[test]
-    fn subrole_read_again_replaces_the_old_one_and_is_reported() {
-        let mut st = state_with(&[(1, 10)]);
-        st.wins.get_mut(&1).unwrap().subrole = Some("AXDialog".into());
-        st.subrole_read(1, 1, Some(Some("AXStandardWindow".into())));
-        assert_eq!(st.wins[&1].subrole.as_deref(), Some("AXStandardWindow"));
-        assert_eq!(st.events, vec![ModelEvent::SubroleRead { wid: 1 }]);
+    fn nothing_of_an_app_in_a_dialog_or_not_answering_is_captured() {
+        let mut st = confirmed_state(&[(1, 10), (2, 10), (3, 20)]);
+        st.apps.get_mut(&10).unwrap().focused = Some(1);
+        assert!(st.may_capture(1) && st.may_capture(2));
+        st.wins.get_mut(&2).unwrap().subrole = Some("AXDialog".into());
+        st.apps.get_mut(&10).unwrap().focused = Some(2);
+        assert!(!st.may_capture(1), "its app shows a dialog");
+        st.apps.get_mut(&10).unwrap().focused = Some(7);
+        assert!(!st.may_capture(1), "focused on a window not known yet");
+        assert!(st.may_capture(3), "another app");
+        st.apps.get_mut(&20).unwrap().busy_since = Some(Instant::now());
+        assert!(!st.may_capture(3), "its app does not answer");
     }
 
     #[test]
-    fn subrole_read_without_a_value_keeps_the_known_one() {
-        let mut st = state_with(&[(1, 10)]);
-        st.wins.get_mut(&1).unwrap().subrole = Some("AXDialog".into());
-        st.subrole_read(1, 1, Some(None));
-        assert_eq!(st.wins[&1].subrole.as_deref(), Some("AXDialog"));
+    fn focus_left_captures_only_when_the_new_window_is_confirmed() {
+        let left = |to: Option<u32>| {
+            let mut st = confirmed_state(&[(1, 10), (2, 20), (3, 20)]);
+            st.wins.get_mut(&3).unwrap().confirmed = false;
+            st.set_current(Some((1, 10)), false);
+            st.set_current(to.map(|w| (w, 20)), false);
+            st.events.contains(&ModelEvent::FocusLeft { wid: 1, capture: true })
+        };
+        assert!(left(Some(2)));
+        assert!(!left(Some(3)), "not confirmed");
+        assert!(!left(Some(9)), "not known yet");
+        assert!(!left(None), "no focused window reported");
     }
 
     #[test]
-    fn subrole_read_that_failed_or_is_outdated_reports_nothing() {
-        let mut st = state_with(&[(1, 10)]);
+    fn confirmation_is_asked_for_once_a_minute_at_most() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut st = state_with(&[(1, 10), (2, 10), (3, 20)]);
+        st.wins.get_mut(&2).unwrap().subrole = Some("AXDialog".into());
+        assert!(!st.confirm_due(2, at(0)), "a known dialog");
+        assert!(!st.confirm_due(9, at(0)), "unknown window");
+        st.apps.get_mut(&20).unwrap().busy_since = Some(t0);
+        assert!(!st.confirm_due(3, at(0)), "its app does not answer");
+        assert!(st.confirm_due(1, at(0)));
+        assert!(!st.confirm_due(1, at(2)));
         st.subrole_read(1, 1, None);
-        st.subrole_read(2, 1, Some(Some("AXDialog".into())));
-        st.subrole_read(1, 9, Some(Some("AXDialog".into())));
-        assert!(st.events.is_empty());
-        assert_eq!(st.wins[&1].subrole, None);
+        assert!(!st.confirm_due(1, at(59)), "no answer: not again every tick");
+        assert!(st.confirm_due(1, at(60)));
+        read(&mut st, 1, STANDARD);
+        assert!(st.confirm_due(1, at(62)), "the answer changed: the next read confirms it");
+        read(&mut st, 1, STANDARD);
+        assert!(!st.confirm_due(1, at(200)), "confirmed");
     }
 
     #[test]
@@ -2780,7 +2853,7 @@ mod tests {
         assert!(st.used.contains_key(&1), "window 1 was current for 5 s");
         assert!(!st.used.contains_key(&2), "window 2 was current for 20 ms only");
         assert_eq!(st.current.map(|c| c.wid), Some(3));
-        let lefts: Vec<u32> = st.events.iter().filter_map(|e| if let ModelEvent::FocusLeft { wid } = e { Some(*wid) } else { None }).collect();
+        let lefts: Vec<u32> = st.events.iter().filter_map(|e| if let ModelEvent::FocusLeft { wid, .. } = e { Some(*wid) } else { None }).collect();
         assert_eq!(lefts, vec![1, 2]);
     }
 

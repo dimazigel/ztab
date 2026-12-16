@@ -71,9 +71,11 @@ const THUMB_MAX_H: f64 = 190.0;
 const ACTIVITY_EVERY_S: f64 = 2.0;
 /// First thumbnails (windows that have none) started per activity tick.
 const FIRST_CAPTURE_BUDGET: usize = 3;
-/// When the panel appears, windows whose thumbnail is missing or older than this are captured
-/// (a quick tap that never shows the panel captures nothing).
-const SHOW_CAPTURE_MAX_AGE: Duration = Duration::from_secs(3);
+/// A window gets its first thumbnail in the background once it has been on screen this long: not
+/// while it is still opening or half drawn.
+const SETTLED_AFTER: Duration = Duration::from_secs(3);
+/// No window is captured again while its thumbnail is younger than this, whatever asks for it.
+const THUMB_MAX_AGE: Duration = Duration::from_secs(60);
 /// Timer slack macOS may use to coalesce ZTab's periodic wake-ups with others.
 const TIMER_TOLERANCE_S: f64 = 0.5;
 /// Watchdog period while ZTab runs normally.
@@ -84,10 +86,10 @@ const WATCHDOG_EVERY_S: f64 = 1.5;
 /// normally end before the next tick.
 const IDLE_TICK_S: f64 = 10.0;
 const SCREEN_OFF_TICK_S: f64 = 30.0;
-/// A window that became current is captured this long afterwards (unless a fresh thumbnail
-/// exists), so a window minimized while focused (Cmd+M, no FocusLeft) still has a real image.
+/// The subrole of a window that became current is read again this long afterwards, and then it is
+/// captured (unless its thumbnail is younger than `THUMB_MAX_AGE`), so a window minimized while
+/// focused (Cmd+M, no FocusLeft) still has a real image.
 const FOCUSED_CAPTURE_AFTER: Duration = Duration::from_millis(1000);
-const FOCUSED_CAPTURE_MAX_AGE: Duration = Duration::from_secs(3);
 /// Main-thread stall detector: a unit of main-thread work longer than this is a stall. The
 /// summary interval can be changed with `--stall-summary-s`; `--stall-period-ms` adds the probe
 /// mode (see `sysstate::StallDetector`).
@@ -276,7 +278,7 @@ struct State {
     mtm: MainThreadMarker,
     switcher: Switcher,
     thumbs: Thumbnailer,
-    /// Since when each window has been on screen (see [`first_captures`]).
+    /// Since when each window has been on screen (see [`settled`]).
     on_screen_since: RefCell<HashMap<u32, Instant>>,
     icons: IconPrefetcher,
     /// Started once Accessibility is granted (or right away for the diagnostics modes).
@@ -754,7 +756,7 @@ impl State {
     }
 
     /// The panel is visible: capture, in the background, the windows whose thumbnail is missing
-    /// or older than `SHOW_CAPTURE_MAX_AGE`: the selected one first, then in MRU order. Minimized
+    /// or older than `THUMB_MAX_AGE`: the selected one first, then in MRU order. Minimized
     /// windows and windows of hidden apps are skipped (they cannot be captured; their image is
     /// the one taken when they lost focus), and so are dialogs; windows that failed recently back
     /// off.
@@ -764,7 +766,7 @@ impl State {
         let sel = self.selected.get();
         let order = self.mru_order.borrow();
         let wids = panel_captures(&wins, &order, sel);
-        self.thumbs.capture_stale(wids, Some(SHOW_CAPTURE_MAX_AGE), THUMB_MAX_W, THUMB_MAX_H, gen_, |g, wid, img| {
+        self.thumbs.capture_stale(wids, Some(THUMB_MAX_AGE), THUMB_MAX_W, THUMB_MAX_H, gen_, |g, wid, img| {
             if let Some(st) = state() {
                 st.on_thumbnail(g, wid, img);
             }
@@ -784,7 +786,7 @@ impl State {
         self.session_landed.borrow_mut().push((wid, at));
     }
 
-    /// A background capture (`refresh_stale` / `capture_one`) landed in the cache.
+    /// A background capture (`refresh_stale`) landed in the cache.
     fn on_thumb_update(&self, wid: u32) {
         if !self.active.get() {
             return;
@@ -1011,16 +1013,13 @@ impl State {
 
     fn on_model_event(&self, e: ModelEvent) {
         match e {
-            ModelEvent::FocusLeft { wid } => {
-                let subrole = self.subrole(wid);
-                if windows::is_capturable_subrole(subrole.as_deref()) {
-                    // Still on screen: the moment to get a real image before it is covered or
+            ModelEvent::FocusLeft { wid, capture } => {
+                if capture {
+                    // Still on screen: the moment to get an image before it is covered or
                     // minimized.
-                    self.thumbs.capture_one(wid);
-                    log(&format!("model: focus left wid={wid} (capturing)"));
-                } else {
-                    log(&format!("model: focus left wid={wid} (not captured: {})", subrole.unwrap_or_default()));
+                    self.thumbs.refresh_stale(&[wid], THUMB_MAX_AGE, 1);
                 }
+                log(&format!("model: focus left wid={wid} may_capture={capture}"));
             }
             ModelEvent::Focused { wid } => {
                 log(&format!("model: focused wid={wid} subrole={}", self.subrole(wid).as_deref().unwrap_or("?")));
@@ -1031,11 +1030,7 @@ impl State {
                     }
                 });
             }
-            ModelEvent::SubroleRead { wid } => {
-                if windows::is_capturable_subrole(self.subrole(wid).as_deref()) {
-                    self.thumbs.refresh_stale(&[wid], FOCUSED_CAPTURE_MAX_AGE, 1);
-                }
-            }
+            ModelEvent::Confirmed { wid } => self.thumbs.refresh_stale(&[wid], THUMB_MAX_AGE, 1),
             ModelEvent::Minimized { wid } => log(&format!("model: minimized wid={wid}")),
             ModelEvent::Destroyed { wid } => self.thumbs.forget(wid),
             ModelEvent::AppLaunched { pid } => self.icons.prefetch([pid]),
@@ -1062,10 +1057,15 @@ impl State {
             let all: Vec<u32> = snap.windows.iter().map(|w| w.wid).collect();
             self.thumbs.retain_only(&all);
         }
-        let wait = |wid, pid| m.first_capture_wait(wid, pid);
-        let first = first_captures(&snap.windows, wait, &mut self.on_screen_since.borrow_mut(), Instant::now());
+        let windows = settled(&snap.windows, &mut self.on_screen_since.borrow_mut(), Instant::now());
+        let (ordinary, unsure): (Vec<&WinInfo>, Vec<&WinInfo>) = windows.into_iter().partition(|w| w.capturable);
+        for w in unsure {
+            m.confirm(w.wid);
+        }
         // No maximum age: only windows without any thumbnail.
+        let first: Vec<u32> = ordinary.iter().map(|w| w.wid).collect();
         self.thumbs.refresh_stale(&first, Duration::MAX, FIRST_CAPTURE_BUDGET);
+        self.thumbs.unstick();
     }
 
     /// Apply the activity read the previous tick started, and start the next read. The read
@@ -4175,26 +4175,12 @@ fn panel_captures(wins: &[WinInfo], order: &[usize], sel: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The on-screen windows that may get their first thumbnail in the background now: those on screen
-/// for as long as `wait` (window id, pid) says, `None` being never. `seen`: since when each window
-/// has been on screen, kept between calls.
-fn first_captures(
-    wins: &[WinInfo],
-    wait: impl Fn(u32, i32) -> Option<Duration>,
-    seen: &mut HashMap<u32, Instant>,
-    now: Instant,
-) -> Vec<u32> {
-    let on_screen: Vec<&WinInfo> =
-        wins.iter().filter(|w| w.capturable && w.on_current_space && !w.minimized && !w.hidden_app).collect();
+/// The windows that have been on screen for `SETTLED_AFTER`. `seen`: since when each window has
+/// been on screen, kept between calls.
+fn settled<'a>(wins: &'a [WinInfo], seen: &mut HashMap<u32, Instant>, now: Instant) -> Vec<&'a WinInfo> {
+    let on_screen: Vec<&WinInfo> = wins.iter().filter(|w| w.on_current_space && !w.minimized && !w.hidden_app).collect();
     seen.retain(|wid, _| on_screen.iter().any(|w| w.wid == *wid));
-    on_screen
-        .into_iter()
-        .filter(|w| {
-            let since = *seen.entry(w.wid).or_insert(now);
-            wait(w.wid, w.pid).is_some_and(|d| now.duration_since(since) >= d)
-        })
-        .map(|w| w.wid)
-        .collect()
+    on_screen.into_iter().filter(|w| now.duration_since(*seen.entry(w.wid).or_insert(now)) >= SETTLED_AFTER).collect()
 }
 
 #[cfg(test)]
@@ -4340,37 +4326,21 @@ mod tests {
     }
 
     #[test]
-    fn first_capture_only_of_settled_windows_that_are_on_screen() {
+    fn settled_windows_have_been_on_screen_for_a_while() {
         let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut seen = HashMap::new();
+        let mut at = |s: u64, wins: &[WinInfo]| -> Vec<u32> {
+            settled(wins, &mut seen, t0 + Duration::from_secs(s)).iter().map(|w| w.wid).collect()
+        };
         let hidden = WinInfo { hidden_app: true, ..win(3, 30) };
         let elsewhere = WinInfo { on_current_space: false, ..win(4, 30) };
-        let dialog = WinInfo { capturable: false, ..win(5, 40) };
-        let wins = vec![win(1, 10), minimized(win(2, 20)), hidden, elsewhere, dialog, win(6, 50), win(7, 60)];
-        // 6: its app's Accessibility does not answer. 7: its subrole is not known yet.
-        let wait = |wid: u32, _| match wid {
-            6 => Some(Duration::from_secs(10)),
-            7 => None,
-            _ => Some(Duration::from_secs(3)),
-        };
-        let mut seen = HashMap::new();
-        assert!(first_captures(&wins, wait, &mut seen, at(0)).is_empty(), "just opened");
-        assert!(first_captures(&wins, wait, &mut seen, at(2)).is_empty());
-        assert_eq!(first_captures(&wins, wait, &mut seen, at(4)), vec![1]);
-        assert_eq!(first_captures(&wins, wait, &mut seen, at(10)), vec![1, 6]);
-    }
-
-    #[test]
-    fn first_capture_wait_starts_again_when_a_window_comes_back() {
-        let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let wait = |_, _| Some(Duration::from_secs(3));
-        let mut seen = HashMap::new();
-        first_captures(&[win(1, 10)], wait, &mut seen, at(0));
-        assert!(first_captures(&[minimized(win(1, 10))], wait, &mut seen, at(4)).is_empty());
-        assert!(seen.is_empty());
-        assert!(first_captures(&[win(1, 10)], wait, &mut seen, at(6)).is_empty(), "being restored");
-        assert_eq!(first_captures(&[win(1, 10)], wait, &mut seen, at(9)), vec![1]);
+        let wins = vec![win(1, 10), minimized(win(2, 20)), hidden, elsewhere];
+        assert!(at(0, &wins).is_empty(), "just opened");
+        assert!(at(2, &wins).is_empty());
+        assert_eq!(at(4, &wins), vec![1]);
+        assert!(at(6, &[minimized(win(1, 10))]).is_empty());
+        assert!(at(8, &wins).is_empty(), "being restored");
+        assert_eq!(at(11, &wins), vec![1]);
     }
 
     #[test]

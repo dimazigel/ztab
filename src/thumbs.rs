@@ -5,8 +5,8 @@
 //! `CGImage` (thread-safe) in a shared cache, each with the time it was captured, and handed to
 //! the caller as `NSImage` on the main queue.
 //!
-//! Every capture goes through one small scheduler: a priority queue (lost-focus captures, then
-//! switcher captures, then background refresh) deduplicated by window id, with a bounded number
+//! Every capture goes through one small scheduler: a priority queue (switcher captures, then
+//! background refresh) deduplicated by window id, with a bounded number
 //! of captures in flight so `replayd` is never flooded. A window that fails to capture (gone,
 //! not in the shareable content, blank image) is remembered with exponential backoff so a
 //! repeated background refresh does not retry it in a storm. A failed capture never removes or
@@ -50,8 +50,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
-/// How long a fetched `SCShareableContent` is reused before refetching (switcher and lost-focus
-/// captures).
+/// How long a fetched `SCShareableContent` is reused before refetching (switcher captures).
 const CONTENT_MAX_AGE: Duration = Duration::from_millis(1500);
 /// Background refresh reuses shareable content this long (window ids are stable). A window that
 /// is missing from it, or whose size no longer matches its current CoreGraphics bounds, makes it
@@ -74,7 +73,7 @@ const FETCH_STUCK_AFTER: Duration = Duration::from_secs(3);
 const SLOT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Captures in flight at once while only background refresh work is queued.
 const MAX_IN_FLIGHT_BACKGROUND: usize = 3;
-/// Captures in flight at once for switcher / lost-focus captures.
+/// Captures in flight at once for switcher captures.
 const MAX_IN_FLIGHT_INTERACTIVE: usize = 3;
 /// Failure backoff: 5 s after the first failure, doubling, at most 60 s.
 const FAIL_BACKOFF_BASE: Duration = Duration::from_secs(5);
@@ -83,7 +82,7 @@ const FAIL_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const EVICTED_KEEP: Duration = Duration::from_secs(30);
 /// Pixels per point used for rendered thumbnails (Retina).
 const PIXEL_SCALE: f64 = 2.0;
-/// Size used by `refresh_stale` / `capture_one` until `capture` or `set_thumb_size` sets one
+/// Size used by `refresh_stale` until `capture` or `set_thumb_size` sets one
 /// (matches the switcher's tile size in main.rs).
 const DEFAULT_MAX_W: f64 = 300.0;
 const DEFAULT_MAX_H: f64 = 190.0;
@@ -118,8 +117,6 @@ struct ContentState {
 /// Capture priority; lower sorts first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Prio {
-    /// `capture_one`: a window that just lost focus (still on screen right now).
-    Focus,
     /// `capture`: the switcher is opening and wants every tile.
     Interactive,
     /// `refresh_stale`.
@@ -209,7 +206,7 @@ struct Shared {
     cache: Mutex<HashMap<u32, Thumb>>,
     content: Mutex<ContentState>,
     sched: Mutex<Sched>,
-    /// Size for `refresh_stale` / `capture_one` (last `capture` size).
+    /// Size for `refresh_stale` (last `capture` size).
     size: Mutex<(f64, f64)>,
     on_update: Mutex<Option<Arc<OnUpdate>>>,
     limit_bg: AtomicUsize,
@@ -324,8 +321,8 @@ impl Thumbnailer {
     ///
     /// These captures jump ahead of queued background refresh work, in the given order. A
     /// window whose capture is already in flight is not captured twice: the callback gets
-    /// that capture's result. The size also becomes the size used by `refresh_stale` and
-    /// `capture_one`.
+    /// that capture's result. The size also becomes the size used by
+    /// `refresh_stale`.
     pub fn capture(
         &self,
         wids: Vec<u32>,
@@ -428,8 +425,8 @@ impl Thumbnailer {
 
     /// Switcher session `generation` (and every earlier one) ended: drop its captures that have
     /// not started, so a quick ⌥Tab tap costs no capture work. Captures already in flight finish
-    /// (and update the cache); queued captures that a background refresh or a lost-focus capture
-    /// also asked for are kept. Generations must increase. Cheap on the main thread.
+    /// (and update the cache); queued captures that a background refresh also
+    /// asked for are kept. Generations must increase. Cheap on the main thread.
     pub fn cancel_generation(&self, generation: u64) {
         let below = generation.saturating_add(1);
         self.shared.cancelled_below.fetch_max(below, Ordering::Relaxed);
@@ -501,31 +498,14 @@ impl Thumbnailer {
         });
     }
 
-    /// Capture one window now, in the background (for example when it loses focus: it is
-    /// still on screen, so this is the moment to get a real image before it is minimized or
-    /// covered). Goes ahead of everything else queued, ignores failure backoff, and is skipped
-    /// if a capture of that window is already in flight. Updates the cache; the
-    /// `set_on_update` callback (if any) runs on the main thread when the image lands.
-    pub fn capture_one(&self, wid: u32) {
+    /// Free captures whose completion was lost and start queued ones. Called periodically, so a
+    /// lost completion never holds the queue; does nothing when no capture is queued or in flight.
+    pub fn unstick(&self) {
+        if self.shared.sched.lock().is_ok_and(|s| s.in_flight.is_empty() && s.queue.is_empty()) {
+            return;
+        }
         let shared = self.shared.clone();
-        bg_queue(DispatchQoS::UserInitiated).exec_async(move || {
-            if !shared.allowed() {
-                return;
-            }
-            let (max_w, max_h) = shared.size.lock().map(|s| *s).unwrap_or((DEFAULT_MAX_W, DEFAULT_MAX_H));
-            enqueue_urgent(
-                &shared,
-                vec![Job {
-                    wid,
-                    prio: Prio::Focus,
-                    max_w,
-                    max_h,
-                    reqs: vec![],
-                    notify: true,
-                }],
-            );
-            pump(&shared);
-        });
+        bg_queue(DispatchQoS::Utility).exec_async(move || pump(&shared));
     }
 
     /// Age of the cached thumbnail for `wid` (None when there is none).
@@ -538,8 +518,8 @@ impl Thumbnailer {
         self.shared.cache.lock().is_ok_and(|c| c.contains_key(&wid))
     }
 
-    /// Callback run on the main thread with the window id whenever a `refresh_stale` or
-    /// `capture_one` capture lands in the cache (use it to update a visible tile from
+    /// Callback run on the main thread with the window id whenever a `refresh_stale`
+    /// capture lands in the cache (use it to update a visible tile from
     /// `cached`). Replaces any previous callback.
     pub fn set_on_update(&self, f: impl Fn(u32) + Send + Sync + 'static) {
         if let Ok(mut u) = self.shared.on_update.lock() {
@@ -547,7 +527,7 @@ impl Thumbnailer {
         }
     }
 
-    /// Size (points, fit within) used by `refresh_stale` and `capture_one`. `capture` also
+    /// Size (points, fit within) used by `refresh_stale`. `capture` also
     /// sets it. Default 300 x 190.
     pub fn set_thumb_size(&self, max_w: f64, max_h: f64) {
         if let Ok(mut s) = self.shared.size.lock() {
@@ -584,8 +564,8 @@ impl Thumbnailer {
         self.shared.counters.peak_in_flight.store(n, Ordering::Relaxed);
     }
 
-    /// Concurrency limits (captures in flight) for background refresh and for switcher /
-    /// lost-focus captures. For measurement.
+    /// Concurrency limits (captures in flight) for background refresh and for switcher
+    /// captures. For measurement.
     #[doc(hidden)]
     pub fn set_concurrency(&self, background: usize, interactive: usize) {
         self.shared.limit_bg.store(background.max(1), Ordering::Relaxed);
@@ -750,7 +730,7 @@ struct Request {
     on_image: Arc<OnImage>,
 }
 
-/// Queue `jobs` (all Focus or all Interactive) ahead of every queued job of the same or lower
+/// Queue `jobs` (all Interactive) ahead of every queued job of the same or lower
 /// priority, keeping their order. A window already in flight gets the callbacks attached to
 /// that capture instead; a window already queued is moved (its callbacks are kept).
 fn enqueue_urgent(shared: &Arc<Shared>, jobs: Vec<Job>) {
@@ -1372,6 +1352,19 @@ mod tests {
     }
 
     #[test]
+    fn unstick_frees_a_lost_capture() {
+        let t = Thumbnailer::new_own_process_only();
+        let started = Instant::now() - SLOT_TIMEOUT - Duration::from_millis(500);
+        t.shared.sched.lock().unwrap().in_flight.insert(1, Flight { token: 1, started, reqs: vec![], notify: false });
+        t.unstick();
+        let until = Instant::now() + Duration::from_secs(2);
+        while t.stats().in_flight > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(t.stats().in_flight, 0);
+    }
+
+    #[test]
     fn urgent_job_does_not_join_a_dead_capture() {
         let shared = Arc::new(Shared::new(true));
         shared.sched.lock().unwrap().in_flight.insert(
@@ -1383,7 +1376,7 @@ mod tests {
                 notify: false,
             },
         );
-        let job = Job { wid: 1, prio: Prio::Focus, max_w: 1.0, max_h: 1.0, reqs: vec![], notify: true };
+        let job = Job { wid: 1, prio: Prio::Interactive, max_w: 1.0, max_h: 1.0, reqs: vec![], notify: true };
         enqueue_urgent(&shared, vec![job]);
         let s = shared.sched.lock().unwrap();
         assert!(!s.in_flight.contains_key(&1));
@@ -1416,12 +1409,12 @@ mod tests {
             );
         }
         enqueue_urgent(&shared, vec![job(11, Prio::Interactive), job(12, Prio::Interactive), job(13, Prio::Interactive)]);
-        enqueue_urgent(&shared, vec![job(14, Prio::Focus)]);
+        enqueue_urgent(&shared, vec![job(14, Prio::Interactive)]);
         let s = shared.sched.lock().unwrap();
         let order: Vec<(u32, Prio)> = s.queue.iter().map(|j| (j.wid, j.prio)).collect();
         assert_eq!(
             order,
-            vec![(14, Prio::Focus), (11, Prio::Interactive), (13, Prio::Interactive), (10, Prio::Background)]
+            vec![(14, Prio::Interactive), (11, Prio::Interactive), (13, Prio::Interactive), (10, Prio::Background)]
         );
         // 11 kept the background job's notify flag; 12 stayed in flight (not queued twice).
         assert!(s.queue[1].notify);

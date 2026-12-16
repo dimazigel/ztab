@@ -1,6 +1,6 @@
 //! Spike for src/thumbs.rs.
 //! Usage: spike_thumbs <outdir> [max_w max_h] [--offscreen | --selftest | --refresh]
-//! --refresh: background refresh (refresh_stale / capture_one / capture through the bounded
+//! --refresh: background refresh (refresh_stale / capture through the bounded
 //! scheduler) with main-thread latency, heartbeat, in-flight, CPU and backoff checks.
 //! Writes <outdir>/out.txt (report), <wid>.png (async capture), <wid>_sync.png (capture_sync),
 //! <wid>_cg.png (CGWindowListCreateImage path).
@@ -775,35 +775,6 @@ fn refresh_mode(outdir: &str, out: &mut Out) {
         100.0 * idle_cpu.as_secs_f64() / t0w.elapsed().as_secs_f64()
     ));
 
-    hb.phase = "capture_one";
-    // ---- phase 3: capture_one refreshes one window now ----
-    if let Some(&w0) = wids.iter().find(|w| t.has_cached(**w)) {
-        let before = t.cache_age(w0);
-        let s0 = t.stats();
-        timed(&mut lat_other, || t.capture_one(w0));
-        hb.beat();
-        hb.spin(&t, Duration::from_millis(600));
-        let s1 = t.stats();
-        out.line(&format!(
-            "CAPTURE_ONE wid={w0}: age before {:?} after {:?}; started +{} ok +{}; on_update count for it {}",
-            before.map(ms),
-            t.cache_age(w0).map(ms),
-            s1.started - s0.started,
-            s1.ok - s0.ok,
-            updates.lock().unwrap().iter().filter(|w| **w == w0).count()
-        ));
-        // Twice in a row while the first is in flight: one capture.
-        let s0 = t.stats();
-        timed(&mut lat_other, || t.capture_one(w0));
-        timed(&mut lat_other, || t.capture_one(w0));
-        hb.beat();
-        hb.spin(&t, Duration::from_millis(600));
-        out.line(&format!(
-            "CAPTURE_ONE x2 back-to-back: started +{} (expect 1, or 2 if the first finished before the second was queued)",
-            t.stats().started - s0.started
-        ));
-    }
-
     hb.phase = "bogus";
     // ---- phase 4: a gone window is not retried in a storm ----
     let bogus = 0xFFFF_FF00u32;
@@ -945,7 +916,7 @@ fn refresh_mode(outdir: &str, out: &mut Out) {
     ));
     // An in-flight capture of a window dropped meanwhile must not re-add it.
     let ok0 = t.stats().ok;
-    t.capture_one(w0);
+    t.refresh_stale(&[w0], Duration::ZERO, 1);
     let until = Instant::now() + Duration::from_millis(200);
     while Instant::now() < until && t.stats().in_flight == 0 {
         std::hint::spin_loop();
@@ -961,7 +932,7 @@ fn refresh_mode(outdir: &str, out: &mut Out) {
     ));
 
     out.line(&format!(
-        "MAIN THREAD: refresh_stale max {} (first call {}), capture/capture_one max {}, cached/has_cached/cache_age max {}",
+        "MAIN THREAD: refresh_stale max {} (first call {}), capture max {}, cached/has_cached/cache_age max {}",
         us(lat_refresh),
         us(lat_first),
         us(lat_other),
