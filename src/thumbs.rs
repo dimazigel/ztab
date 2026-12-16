@@ -755,6 +755,8 @@ struct Request {
 /// that capture instead; a window already queued is moved (its callbacks are kept).
 fn enqueue_urgent(shared: &Arc<Shared>, jobs: Vec<Job>) {
     let Ok(mut s) = shared.sched.lock() else { return };
+    // A capture whose completion was lost must not swallow the new request.
+    reclaim_stuck(shared, &mut s);
     let mut batch: Vec<Job> = Vec::with_capacity(jobs.len());
     let mut seen = HashSet::new();
     for mut job in jobs {
@@ -1367,6 +1369,25 @@ mod tests {
         assert!(s.failures.get(&1).is_some_and(Failure::backing_off));
         assert_eq!(shared.counters.reclaimed.load(Ordering::Relaxed), 1);
         assert_eq!(reclaim_stuck(&shared, &mut s), 0);
+    }
+
+    #[test]
+    fn urgent_job_does_not_join_a_dead_capture() {
+        let shared = Arc::new(Shared::new(true));
+        shared.sched.lock().unwrap().in_flight.insert(
+            1,
+            Flight {
+                token: 1,
+                started: Instant::now() - SLOT_TIMEOUT - Duration::from_millis(500),
+                reqs: vec![],
+                notify: false,
+            },
+        );
+        let job = Job { wid: 1, prio: Prio::Focus, max_w: 1.0, max_h: 1.0, reqs: vec![], notify: true };
+        enqueue_urgent(&shared, vec![job]);
+        let s = shared.sched.lock().unwrap();
+        assert!(!s.in_flight.contains_key(&1));
+        assert_eq!(s.queue.iter().map(|j| j.wid).collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]

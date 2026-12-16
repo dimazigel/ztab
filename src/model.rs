@@ -116,6 +116,14 @@ const RESUME_RESCAN_SPREAD: Duration = Duration::from_millis(150);
 /// periodic snapshots into a rescan of its app every `POKE_EVERY`. See [`Asks`].
 const REPOKE_SAME_WINDOW: Duration = Duration::from_secs(30);
 
+/// A window without a thumbnail gets its first one in the background once it has been on screen
+/// this long: later than the capture a second after it gained focus, so that one is never skipped
+/// for an image of a half-drawn window.
+const FIRST_CAPTURE_AFTER: Duration = Duration::from_secs(3);
+/// The same for a window Accessibility has not told about: its app may only be slow to answer (and
+/// the window a dialog), so it has to look broken for this long.
+const FIRST_CAPTURE_AFTER_NO_AX: Duration = Duration::from_secs(10);
+
 const APP_NOTIFICATIONS: [&str; 6] = [
     "AXWindowCreated",
     "AXFocusedWindowChanged",
@@ -139,6 +147,9 @@ pub enum ModelEvent {
     FocusLeft { wid: u32 },
     /// `wid` became the current window.
     Focused { wid: u32 },
+    /// The subrole of `wid` was read again, as `read_subrole` asked (not sent when the app did not
+    /// answer): `subrole` is up to date now.
+    SubroleRead { wid: u32 },
     Minimized { wid: u32 },
     Destroyed { wid: u32 },
     /// A regular app appeared after the model started (not sent for apps running at start).
@@ -540,6 +551,22 @@ impl WindowModel {
     /// Accessibility subrole of window `wid`, as last read (`None`: unknown window or subrole).
     pub fn subrole(&self, wid: u32) -> Option<String> {
         self.shared.lock().wins.get(&wid).and_then(|w| w.subrole.clone())
+    }
+
+    /// Read the subrole of `wid` again, on its app's thread: an app may set it only after it
+    /// created the window. [`ModelEvent::SubroleRead`] follows if the app answers.
+    pub fn read_subrole(&self, wid: u32) {
+        let pid = self.shared.lock().wins.get(&wid).map(|w| w.pid);
+        if let Some(pid) = pid {
+            self.poke(pid, Cmd::ReadSubrole(wid));
+        }
+    }
+
+    /// How long window `wid` of app `pid` must have been on screen before it may get its first
+    /// thumbnail in the background; `None`: not at all (a dialog), or not yet (its subrole is
+    /// still unknown, though its app answers over Accessibility).
+    pub fn first_capture_wait(&self, wid: u32, pid: i32) -> Option<Duration> {
+        self.shared.lock().first_capture_wait(wid, pid)
     }
 
     /// Where events go. They are delivered on the main thread, outside any model lock.
@@ -1278,6 +1305,31 @@ impl State {
         self.wins.iter().filter(|(_, w)| w.minimized).map(|(wid, w)| (*wid, w.min_seq)).collect()
     }
 
+    /// See [`WindowModel::first_capture_wait`].
+    fn first_capture_wait(&self, wid: u32, pid: i32) -> Option<Duration> {
+        if self.own_wins.iter().any(|w| w.wid == wid) {
+            return Some(FIRST_CAPTURE_AFTER);
+        }
+        if let Some(w) = self.wins.get(&wid) {
+            let ordinary = w.subrole.is_some() && windows::is_capturable_subrole(w.subrole.as_deref());
+            return ordinary.then_some(FIRST_CAPTURE_AFTER);
+        }
+        // As in `snapshot()`: an app that was scanned and has known windows answers for all of them.
+        let answers = self.apps.get(&pid).is_some_and(|a| a.ready) && self.wins.values().any(|w| w.pid == pid);
+        (!answers).then_some(FIRST_CAPTURE_AFTER_NO_AX)
+    }
+
+    /// The app thread read the subrole of `wid` again: `None` when the app did not answer,
+    /// `Some(None)` when the window has none.
+    fn subrole_read(&mut self, epoch_: u64, wid: u32, read: Option<Option<String>>) {
+        let Some(subrole) = read else { return };
+        let Some(w) = self.wins.get_mut(&wid).filter(|w| w.epoch == epoch_) else { return };
+        if subrole.is_some() {
+            w.subrole = subrole;
+        }
+        self.events.push(ModelEvent::SubroleRead { wid });
+    }
+
     /// Make `new` (wid, pid) the current window. `explicit` (ZTab switched to it) enters it into
     /// the MRU history right away; otherwise it enters once it has been current for `SETTLE`.
     fn set_current(&mut self, new: Option<(u32, i32)>, explicit: bool) {
@@ -1710,6 +1762,8 @@ enum Cmd {
     /// Rescan after this delay (unless one is due sooner).
     RescanAfter(Duration),
     RefreshFocus,
+    /// Read the subrole of this window again.
+    ReadSubrole(u32),
 }
 
 struct AppThread {
@@ -1940,6 +1994,7 @@ impl AppCtx {
                 }
                 Cmd::RescanAfter(d) => self.schedule_scan(d),
                 Cmd::RefreshFocus => self.refresh_focus(),
+                Cmd::ReadSubrole(wid) => self.read_subrole(wid),
             }
         }
         if !self.local.borrow().app_subscribed {
@@ -2158,6 +2213,18 @@ impl AppCtx {
             self.add_window(el.clone(), false);
         }
         self.report_focus(f.map(|(w, _)| w), true);
+    }
+
+    fn read_subrole(&self, wid: u32) {
+        let Some(el) = self.local.borrow().els.get(&wid).cloned() else { return };
+        let read = match windows::ax_attr_res(&el, "AXSubrole") {
+            Ok(v) => Some(v.downcast::<CFString>().ok().map(|s| s.to_string())),
+            Err(AXError::NoValue) | Err(AXError::AttributeUnsupported) => Some(None),
+            Err(_) => None,
+        };
+        let mut st = self.shared.lock();
+        st.subrole_read(self.epoch, wid, read);
+        self.shared.flush(st);
     }
 
     fn report_focus(&self, focus: Option<u32>, polled: bool) {
@@ -2434,6 +2501,52 @@ mod tests {
             st.wins.insert(wid, WinRec { pid, epoch: 1, el: el(), title: None, subrole: None, minimized: false, changed_at: None, min_seq: 0, in_ax_list: true, added_at: Instant::now() });
         }
         st
+    }
+
+    #[test]
+    fn first_capture_waits_for_the_subrole_unless_accessibility_is_broken() {
+        let mut st = state_with(&[(1, 10), (2, 10), (3, 10)]);
+        st.apps.get_mut(&10).unwrap().ready = true;
+        st.wins.get_mut(&1).unwrap().subrole = Some("AXStandardWindow".into());
+        st.wins.get_mut(&2).unwrap().subrole = Some("AXDialog".into());
+        assert_eq!(st.first_capture_wait(1, 10), Some(FIRST_CAPTURE_AFTER));
+        assert_eq!(st.first_capture_wait(2, 10), None, "a dialog");
+        assert_eq!(st.first_capture_wait(3, 10), None, "subrole not read yet");
+        assert_eq!(st.first_capture_wait(4, 10), None, "not reported yet by an app that answers");
+        // An app that never answered, and one that reports no window although it has some.
+        for (pid, ready) in [(20, false), (30, true)] {
+            let mut app = AppRec::new(1, &AppMeta { name: String::new(), bundle_id: None, hidden: false });
+            app.ready = ready;
+            st.apps.insert(pid, app);
+            assert_eq!(st.first_capture_wait(5, pid), Some(FIRST_CAPTURE_AFTER_NO_AX));
+        }
+    }
+
+    #[test]
+    fn subrole_read_again_replaces_the_old_one_and_is_reported() {
+        let mut st = state_with(&[(1, 10)]);
+        st.wins.get_mut(&1).unwrap().subrole = Some("AXDialog".into());
+        st.subrole_read(1, 1, Some(Some("AXStandardWindow".into())));
+        assert_eq!(st.wins[&1].subrole.as_deref(), Some("AXStandardWindow"));
+        assert_eq!(st.events, vec![ModelEvent::SubroleRead { wid: 1 }]);
+    }
+
+    #[test]
+    fn subrole_read_without_a_value_keeps_the_known_one() {
+        let mut st = state_with(&[(1, 10)]);
+        st.wins.get_mut(&1).unwrap().subrole = Some("AXDialog".into());
+        st.subrole_read(1, 1, Some(None));
+        assert_eq!(st.wins[&1].subrole.as_deref(), Some("AXDialog"));
+    }
+
+    #[test]
+    fn subrole_read_that_failed_or_is_outdated_reports_nothing() {
+        let mut st = state_with(&[(1, 10)]);
+        st.subrole_read(1, 1, None);
+        st.subrole_read(2, 1, Some(Some("AXDialog".into())));
+        st.subrole_read(1, 9, Some(Some("AXDialog".into())));
+        assert!(st.events.is_empty());
+        assert_eq!(st.wins[&1].subrole, None);
     }
 
     #[test]
